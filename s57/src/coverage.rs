@@ -145,6 +145,7 @@ pub fn resolve_coverage(source: &str, covered: &[Polygon], uncovered: &[Polygon]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture_logs;
     use geo::{LineString, coord};
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
@@ -162,31 +163,6 @@ mod tests {
 
     fn area(m: &MultiPolygon) -> f64 {
         m.unsigned_area()
-    }
-
-    /// Run `f` under a thread-local subscriber; return its result and the
-    /// formatted (ANSI-free) log lines it emitted.
-    fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let capture = Capture::default();
-        let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let bytes = capture.0.lock().unwrap().clone();
-        (out, String::from_utf8(bytes).unwrap())
     }
 
     const UNCLAIMED: &str = "not-covered areas outside any covered area";
@@ -284,14 +260,37 @@ mod tests {
     /// are left out, with a warning, and the rest resolves as usual.
     #[test]
     fn areas_off_the_globe_are_left_out() {
-        let (result, logs) = capture_logs(|| {
-            resolve_coverage(
-                "t",
-                &[rect(0.0, 0.0, 1.0, 1.0), rect(0.5, 0.5, 1e200, 1.0)],
-                &[rect(0.0, 0.0, 0.5, 1.0), rect(f64::NAN, 0.0, 0.75, 1.0)],
-            )
-        });
-        assert!((area(&result) - 0.5).abs() < 1e-9, "{}", area(&result));
-        assert!(logs.contains("covered=1 uncovered=1"), "{logs}");
+        let (covered, off_covered) = (rect(0.0, 0.0, 1.0, 1.0), rect(0.5, 0.5, 1e200, 1.0));
+        let (gap, off_gap) = (rect(0.0, 0.0, 0.5, 1.0), rect(f64::NAN, 0.0, 0.75, 1.0));
+        // (covered, not covered, expected warning)
+        let cases = [
+            (vec![covered.clone()], vec![gap.clone()], None),
+            (
+                vec![covered.clone(), off_covered.clone()],
+                vec![gap.clone()],
+                Some("covered=1 uncovered=0"),
+            ),
+            (
+                vec![covered.clone()],
+                vec![gap.clone(), off_gap.clone()],
+                Some("covered=0 uncovered=1"),
+            ),
+            (
+                vec![covered, off_covered],
+                vec![gap, off_gap],
+                Some("covered=1 uncovered=1"),
+            ),
+        ];
+        for (covered, uncovered, expected) in cases {
+            let (result, logs) = capture_logs(|| resolve_coverage("t", &covered, &uncovered));
+            assert!((area(&result) - 0.5).abs() < 1e-9, "{}", area(&result));
+            match expected {
+                None => assert!(!logs.contains("off the globe"), "{logs}"),
+                Some(counts) => {
+                    assert!(logs.contains("areas off the globe, ignored"), "{logs}");
+                    assert!(logs.contains(counts), "{counts}: {logs}");
+                }
+            }
+        }
     }
 }

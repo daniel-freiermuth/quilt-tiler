@@ -1249,6 +1249,50 @@ mod tests {
         );
     }
 
+    /// A light outside the tile still draws there when its sector reaches
+    /// in: the tile gate sizes the light by its own `VALNMR`, even when
+    /// other attributes come first.
+    #[test]
+    fn render_gates_a_light_by_its_own_nominal_range() {
+        let center = Point::new(10.0, 55.0);
+        // Starts ≈ 960 m east of the light: past the 700 m reach of the
+        // 3 nm default, inside the 1200 m radial of VALNMR 8.
+        let west = center.x() + 0.015;
+        let wgs84 = Bbox {
+            west,
+            south: center.y() - 0.01,
+            east: west + 0.02,
+            north: center.y() + 0.01,
+        };
+        let tile = TileGeom {
+            geom: MultiPolygon::new(vec![Polygon::from(wgs84)]),
+            merc: wgs84.to_web_mercator(),
+            scale: 0,
+        };
+        let attr = |code, value| s57::Attribute { code, value };
+        let light = s57::Feature {
+            type_code: 75,
+            ..feat(
+                s57::Geometry::Point(center),
+                vec![
+                    attr(75, s57::AttrValue::Str("1".into())),
+                    // Drawn reciprocal: the SECTR1 radial points due east.
+                    attr(136, s57::AttrValue::Double(270.0)),
+                    attr(137, s57::AttrValue::Double(0.0)),
+                    attr(178, s57::AttrValue::Double(8.0)),
+                ],
+            )
+        };
+        let layers = cell(vec![light]).render(&tile).expect("renders");
+        let kinds: Vec<_> = layers
+            .get("LIGHTS_SECTOR")
+            .into_iter()
+            .flatten()
+            .filter_map(kind_of)
+            .collect();
+        assert_eq!(kinds, ["radial"]);
+    }
+
     /// Closed axis-aligned rectangle ring in `(lon, lat)` degrees.
     fn rect_ring(west: f64, south: f64, east: f64, north: f64) -> LineString {
         LineString::from(vec![

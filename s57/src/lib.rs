@@ -144,6 +144,32 @@ impl S57Cell {
     }
 }
 
+/// Run `f` under a thread-local subscriber; return its result and the
+/// formatted (ANSI-free) log lines it emitted.
+#[cfg(test)]
+pub(crate) fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let bytes = capture.0.lock().unwrap().clone();
+    (out, String::from_utf8(bytes).unwrap())
+}
+
 // ── Object-class and attribute code tables ───────────────────────────────────
 // Auto-generated from OpenCPN s57objectclasses.csv and s57attributes.csv.
 
@@ -843,5 +869,63 @@ mod tests {
             .collect();
         assert_eq!(kept, ["area", "point", "none"]);
         assert_eq!(cell.coverage.0, vec![good]);
+    }
+
+    /// The warning counts what was dropped of each kind, and only appears
+    /// when something was.
+    #[test]
+    fn drop_non_geographic_warns_with_what_it_dropped() {
+        let feature = |geometry| Feature {
+            type_code: 42,
+            id: 0,
+            primitive: 1,
+            attributes: Vec::new(),
+            geometry,
+        };
+        let good = Polygon::new(square(10.0, 56.0, 1.0), vec![]);
+        let bad = Polygon::new(square(1e200, 56.0, 1.0), vec![]);
+        let (on, off) = (Point::new(10.5, 56.5), Point::new(f64::NAN, 56.5));
+        // (features, coverage, expected warning)
+        let cases = [
+            (vec![on, on], vec![good.clone()], None),
+            (
+                vec![on, off],
+                vec![good.clone()],
+                Some("features=1 coverage=0"),
+            ),
+            (
+                vec![on],
+                vec![good.clone(), bad.clone()],
+                Some("features=0 coverage=1"),
+            ),
+            (
+                vec![off, off, on],
+                vec![bad, good],
+                Some("features=2 coverage=1"),
+            ),
+        ];
+        for (points, coverage, expected) in cases {
+            let mut cell = S57Cell {
+                name: "C".into(),
+                native_scale: 50_000,
+                bounds: [10.0, 56.0, 11.0, 57.0],
+                features: points
+                    .into_iter()
+                    .map(|p| feature(Geometry::Point(p)))
+                    .collect(),
+                coverage: MultiPolygon::new(coverage),
+                source: "c.oesu".into(),
+                text_descriptions: HashMap::new(),
+                edition_date: EditionDate::unknown(),
+            };
+            let ((), logs) = crate::capture_logs(|| cell.drop_non_geographic());
+            match expected {
+                None => assert!(!logs.contains("off the globe"), "{logs}"),
+                Some(counts) => {
+                    assert!(logs.contains("geometry off the globe, dropped"), "{logs}");
+                    assert!(logs.contains(counts), "{counts}: {logs}");
+                }
+            }
+        }
     }
 }
