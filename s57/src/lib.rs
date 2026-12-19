@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 pub use coverage::resolve_coverage;
 pub use edition_date::EditionDate;
-use geo_types::{LineString, MultiPolygon, Point, Polygon};
+use geo_types::{Coord, LineString, MultiPolygon, Point, Polygon};
 
 #[derive(Debug, Clone)]
 pub enum AttrValue {
@@ -44,6 +44,44 @@ pub enum Geometry {
     Soundings(Vec<(Point, f64)>), // (position, depth)
     Line(LineString),             // single stroke (sequence of vertices)
     Area(Polygon),
+}
+
+impl Geometry {
+    /// Whether every coordinate passes [`is_geographic`].
+    #[must_use]
+    pub fn is_geographic(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Point(p) => is_geographic(p.0),
+            Self::Soundings(soundings) => soundings.iter().all(|(p, _)| is_geographic(p.0)),
+            Self::Line(line) => line.coords().all(|c| is_geographic(*c)),
+            Self::Area(area) => polygon_is_geographic(area),
+        }
+    }
+}
+
+/// Whether `c` can be a WGS84 `[lon, lat]` position: latitude within ±90°,
+/// longitude within ±360° (eastings carried past the antimeridian
+/// included). Non-finite coordinates fail.
+///
+/// Decoders pass malformed coordinates through — a corrupt scale factor or
+/// raw `_XY` value can put a vertex at 1e300° — and geo's boolean
+/// operations panic on any coordinate beyond 2^500 or non-finite, so
+/// geometry failing this must not reach them.
+#[must_use]
+pub fn is_geographic(c: Coord) -> bool {
+    // NaN fails both comparisons.
+    c.x.abs() <= 360.0 && c.y.abs() <= 90.0
+}
+
+/// Whether every coordinate of every ring of `polygon` passes
+/// [`is_geographic`].
+#[must_use]
+pub fn polygon_is_geographic(polygon: &Polygon) -> bool {
+    std::iter::once(polygon.exterior())
+        .chain(polygon.interiors())
+        .flat_map(LineString::coords)
+        .all(|c| is_geographic(*c))
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +121,27 @@ pub struct S57Cell {
     /// equally-zoom-fit tile candidates — not a general identity/ordering
     /// for this type, so `S57Cell` deliberately has no `Eq`/`Ord` impl.
     pub edition_date: EditionDate,
+}
+
+impl S57Cell {
+    /// Drop the features and coverage areas with a coordinate failing
+    /// [`is_geographic`], warning how many: a malformed record loses itself,
+    /// not the cell, and never reaches the boolean operations.
+    pub fn drop_non_geographic(&mut self) {
+        let (features, coverage) = (self.features.len(), self.coverage.0.len());
+        self.features.retain(|f| f.geometry.is_geographic());
+        self.coverage.0.retain(polygon_is_geographic);
+        let features = features - self.features.len();
+        let coverage = coverage - self.coverage.0.len();
+        if features + coverage > 0 {
+            tracing::warn!(
+                source = %self.source,
+                features,
+                coverage,
+                "geometry off the globe, dropped"
+            );
+        }
+    }
 }
 
 // ── Object-class and attribute code tables ───────────────────────────────────
@@ -703,4 +762,86 @@ pub fn attribute(acronym: &str) -> Option<(u16, AttrType)> {
         .iter()
         .find(|(_, a, _)| *a == acronym)
         .map(|&(c, _, t)| (c, t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo_types::coord;
+
+    fn square(x0: f64, y0: f64, size: f64) -> LineString {
+        LineString::from(vec![
+            (x0, y0),
+            (x0 + size, y0),
+            (x0 + size, y0 + size),
+            (x0, y0 + size),
+            (x0, y0),
+        ])
+    }
+
+    #[test]
+    fn coordinates_on_the_globe_are_geographic() {
+        for (x, y) in [(0.0, 0.0), (-360.0, -90.0), (360.0, 90.0), (179.9, 56.0)] {
+            assert!(is_geographic(coord! { x: x, y: y }), "({x}, {y})");
+        }
+        for (x, y) in [
+            (1e200, 56.0),
+            (10.0, -1e200),
+            (360.5, 0.0),
+            (0.0, 90.5),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+        ] {
+            assert!(!is_geographic(coord! { x: x, y: y }), "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn drop_non_geographic_keeps_only_geometry_on_the_globe() {
+        let feature = |geometry| Feature {
+            type_code: 42,
+            id: 0,
+            primitive: 2,
+            attributes: Vec::new(),
+            geometry,
+        };
+        let good = Polygon::new(square(10.0, 56.0, 1.0), vec![]);
+        // Off the globe only in a hole: every ring counts.
+        let bad_hole = Polygon::new(square(10.0, 56.0, 1.0), vec![square(1e200, 56.2, 0.1)]);
+        let mut cell = S57Cell {
+            name: "C".into(),
+            native_scale: 50_000,
+            bounds: [10.0, 56.0, 11.0, 57.0],
+            features: vec![
+                feature(Geometry::Area(good.clone())),
+                feature(Geometry::Area(bad_hole.clone())),
+                feature(Geometry::Line(square(f64::NAN, 56.0, 1.0))),
+                feature(Geometry::Point(Point::new(10.5, f64::INFINITY))),
+                feature(Geometry::Soundings(vec![
+                    (Point::new(10.5, 56.5), 3.0),
+                    (Point::new(1e300, 56.5), 3.0),
+                ])),
+                feature(Geometry::Point(Point::new(10.5, 56.5))),
+                feature(Geometry::None),
+            ],
+            coverage: MultiPolygon::new(vec![good.clone(), bad_hole]),
+            source: "c.oesu".into(),
+            text_descriptions: HashMap::new(),
+            edition_date: EditionDate::unknown(),
+        };
+        cell.drop_non_geographic();
+        let kept: Vec<_> = cell
+            .features
+            .iter()
+            .map(|f| match &f.geometry {
+                Geometry::Area(_) => "area",
+                Geometry::Point(_) => "point",
+                Geometry::None => "none",
+                Geometry::Line(_) | Geometry::Soundings(_) => "dropped kind",
+            })
+            .collect();
+        assert_eq!(kept, ["area", "point", "none"]);
+        assert_eq!(cell.coverage.0, vec![good]);
+    }
 }

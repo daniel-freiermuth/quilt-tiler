@@ -53,14 +53,37 @@ use geo::{Area, BooleanOps, Intersects, MultiPolygon, Polygon};
 /// and full-erasure not-covered areas are data-quality issues, not failures:
 /// they are logged (with `source`) and handled best-effort.
 ///
+/// Areas are WGS84 `[lon, lat]`. One with a coordinate off the globe
+/// ([`crate::is_geographic`]) comes from a malformed record and would make
+/// the boolean operations panic: it is left out and logged too.
+///
 /// The result has no overlapping polygons: geo's boolean operations use the
 /// even-odd fill rule, so a region shared by two members of one
 /// `MultiPolygon` would count as *outside* it when tiles are clipped to it.
 #[must_use]
 pub fn resolve_coverage(source: &str, covered: &[Polygon], uncovered: &[Polygon]) -> MultiPolygon {
+    // Areas off the globe come from malformed records; the boolean
+    // operations below would panic on them.
+    fn on_globe(areas: &[Polygon]) -> Vec<&Polygon> {
+        areas
+            .iter()
+            .filter(|a| crate::polygon_is_geographic(a))
+            .collect()
+    }
+    let (all_covered, all_uncovered) = (covered.len(), uncovered.len());
+    let (covered, uncovered) = (on_globe(covered), on_globe(uncovered));
+    if covered.len() < all_covered || uncovered.len() < all_uncovered {
+        tracing::warn!(
+            source,
+            covered = all_covered - covered.len(),
+            uncovered = all_uncovered - uncovered.len(),
+            "areas off the globe, ignored"
+        );
+    }
+
     let mut overlapping = false;
-    for (i, a) in covered.iter().enumerate() {
-        for (j, b) in covered.iter().enumerate().skip(i + 1) {
+    for (i, a) in covered.iter().copied().enumerate() {
+        for (j, b) in covered.iter().copied().enumerate().skip(i + 1) {
             if a.intersects(b) {
                 tracing::warn!(source, i, j, "overlapping covered areas");
                 overlapping = true;
@@ -70,9 +93,9 @@ pub fn resolve_coverage(source: &str, covered: &[Polygon], uncovered: &[Polygon]
 
     let mut claimed = vec![false; uncovered.len()];
     let mut polys: Vec<Polygon> = Vec::new();
-    for area in covered {
+    for area in covered.iter().copied() {
         let mut remaining = MultiPolygon::new(vec![area.clone()]);
-        for (index, gap) in uncovered.iter().enumerate() {
+        for (index, gap) in uncovered.iter().copied().enumerate() {
             if !gap.intersects(area) {
                 continue;
             }
@@ -220,7 +243,7 @@ mod tests {
             resolve_coverage(
                 "t",
                 &[rect(0.0, 0.0, 5.0, 5.0)],
-                &[rect(100.0, 100.0, 110.0, 110.0)],
+                &[rect(100.0, 50.0, 110.0, 60.0)],
             )
         });
         assert_eq!(result.0.len(), 1);
@@ -254,5 +277,21 @@ mod tests {
         let tile = MultiPolygon::new(vec![rect(0.0, 0.0, 3.0, 1.0)]);
         let in_tile = coverage.intersection(&tile);
         assert!((area(&in_tile) - 3.0).abs() < 1e-9, "{}", area(&in_tile));
+    }
+
+    /// A malformed cell can decode to coordinates far off the globe; the
+    /// overlay engine panics on any beyond 2^500 (or non-finite). Such areas
+    /// are left out, with a warning, and the rest resolves as usual.
+    #[test]
+    fn areas_off_the_globe_are_left_out() {
+        let (result, logs) = capture_logs(|| {
+            resolve_coverage(
+                "t",
+                &[rect(0.0, 0.0, 1.0, 1.0), rect(0.5, 0.5, 1e200, 1.0)],
+                &[rect(0.0, 0.0, 0.5, 1.0), rect(f64::NAN, 0.0, 0.75, 1.0)],
+            )
+        });
+        assert!((area(&result) - 0.5).abs() < 1e-9, "{}", area(&result));
+        assert!(logs.contains("covered=1 uncovered=1"), "{logs}");
     }
 }
