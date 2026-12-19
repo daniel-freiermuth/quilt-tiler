@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 oesu            = { path = "oesu" }
 s57             = { path = "s57" }
-mlt-core        = "0.24"
+mlt-core        = "0.29"
 pmtiles         = { version = "0.23", default-features = false, features = ["write"] }
 martin-tile-utils = "0.7.4"
 anyhow          = "1"
@@ -22,9 +22,10 @@ indicatif       = { version = "0.18.4", features = ["rayon"] }
 serde_json      = "1"
 tracing         = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-geo = { version = "0.33.1", default-features = false, features = ["spade"] }
+geo = { version = "0.34.0", default-features = false, features = ["spade"] }
 # geo's boolean ops pick their integer grid per call; `tile_grid` fixes it
-# to the tile. 9.x: 4.5 (geo's) panics on some real coverages.
+# to the tile. Keep on the major geo uses: 4.5 (geo 0.33's) panicked on
+# some real coverages, and one solver version keeps all polygon algebra alike.
 i_overlay = { version = "9.2.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rnc-format      = { path = "rnc-format" }

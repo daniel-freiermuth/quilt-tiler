@@ -318,13 +318,16 @@ mod tests {
         assert!(cut.0[0].exterior().coords().any(|c| c.x == TILE.west));
         assert!(cut.0[0].exterior().coords().any(|c| c.y == TILE.north));
         // And the crossings are where the diamond's edges meet the tile's:
-        // the cut is the diamond's part inside the tile.
-        let inside = geo::BooleanOps::intersection(&diamond, &grid.whole());
+        // the cut is the diamond's part inside the tile. That is the whole
+        // tile but its south-east corner, which the diamond's edge cuts off
+        // as a right triangle with legs 1/360 and 1/440: 1/16 − 1/316800.
+        // Exact, not geo's intersection: that snaps to a grid sized to the
+        // diamond and lands ~2e-12 off.
+        let inside = 19799.0 / 316_800.0;
         assert!(
-            (cut.unsigned_area() - inside.unsigned_area()).abs() < 1e-12,
-            "{} vs {}",
+            (cut.unsigned_area() - inside).abs() < 1e-15,
+            "{} vs {inside}",
             cut.unsigned_area(),
-            inside.unsigned_area()
         );
     }
 

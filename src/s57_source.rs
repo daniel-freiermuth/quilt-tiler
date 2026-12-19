@@ -198,19 +198,12 @@ impl TileSource for s57::S57Cell {
                     continue;
                 }
 
-                let valnmr = feat
-                    .attributes
-                    .iter()
-                    .find(|a| a.code == 178)
-                    .and_then(|a| {
-                        if let s57::AttrValue::Double(v) = a.value {
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(3.0);
-                let r_m = valnmr.mul_add(50.0, 200.0_f64).min(600.0);
+                let r_m = light_radius_m(
+                    feat.attributes
+                        .iter()
+                        .find(|a| a.code == 178)
+                        .and_then(|a| valid_valnmr(&a.value)),
+                );
                 let d_lat = r_m * 2.0 / 111_320.0;
                 let d_lon = r_m * 2.0 / (111_320.0 * center.y().to_radians().cos());
                 let arc_bbox = Bbox {
@@ -502,6 +495,35 @@ fn quantize_point(p: Point) -> (i64, i64) {
     )
 }
 
+/// A `SECTR1`/`SECTR2` bearing, unless malformed (not a finite number):
+/// a non-finite bearing would put every vertex of the synthesized sector off
+/// the globe, where clipping panics.
+const fn valid_sectr(value: &s57::AttrValue) -> Option<f64> {
+    match *value {
+        s57::AttrValue::Double(v) if v.is_finite() => Some(v),
+        _ => None,
+    }
+}
+
+/// A `VALNMR` nominal range in nautical miles, unless malformed (not a
+/// finite, non-negative number): a huge negative one would put the
+/// synthesized arc off the globe, where clipping panics.
+fn valid_valnmr(value: &s57::AttrValue) -> Option<f64> {
+    match *value {
+        s57::AttrValue::Double(v) if v.is_finite() && v >= 0.0 => Some(v),
+        _ => None,
+    }
+}
+
+/// Radius in metres of a light's drawn arc from its `VALNMR` (3 nm when
+/// absent): 200 m plus 50 m per nautical mile, at most 600 m.
+fn light_radius_m(valnmr: Option<f64>) -> f64 {
+    valnmr
+        .unwrap_or(3.0)
+        .mul_add(50.0, 200.0_f64)
+        .min(600.0_f64)
+}
+
 /// Flat-Earth bearing + distance → destination point.  Valid for ≤ 1200 m.
 fn bearing_offset(coord: Coord, bearing_deg: f64, dist_m: f64) -> Coord {
     let d_lat = dist_m / 111_320.0;
@@ -565,7 +587,7 @@ fn light_sectors_to_features(
     let mut colour = "";
     let mut sectr1: Option<f64> = None;
     let mut sectr2: Option<f64> = None;
-    let mut valnmr: f64 = 3.0;
+    let mut valnmr: Option<f64> = None;
 
     for attr in attrs {
         match attr.code {
@@ -581,21 +603,9 @@ fn light_sectors_to_features(
                     colour = s.as_str();
                 }
             }
-            136 => {
-                if let s57::AttrValue::Double(v) = attr.value {
-                    sectr1 = Some(v);
-                }
-            }
-            137 => {
-                if let s57::AttrValue::Double(v) = attr.value {
-                    sectr2 = Some(v);
-                }
-            }
-            178 => {
-                if let s57::AttrValue::Double(v) = attr.value {
-                    valnmr = v;
-                }
-            }
+            136 => sectr1 = valid_sectr(&attr.value).or(sectr1),
+            137 => sectr2 = valid_sectr(&attr.value).or(sectr2),
+            178 => valnmr = valid_valnmr(&attr.value).or(valnmr),
             _ => {}
         }
     }
@@ -609,7 +619,7 @@ fn light_sectors_to_features(
     let sectr2 = sectr2.map(|b| (b + 180.0) % 360.0);
 
     let hex = light_colour_hex(colour);
-    let r_m = valnmr.mul_add(50.0, 200.0_f64).min(600.0_f64);
+    let r_m = light_radius_m(valnmr);
 
     #[allow(clippy::float_cmp)] // exact equality: same bearing = no sector
     let sectors = match (sectr1, sectr2) {
@@ -1710,6 +1720,43 @@ mod tests {
             close(east.y, 55.0),
             "90° must not move north/south: {east:?}"
         );
+    }
+
+    /// A malformed `SECTR1`/`SECTR2`/`VALNMR` (non-finite, or a negative
+    /// range) would put the synthesized arc off the globe, where the clip
+    /// panics. It is ignored instead: the light is drawn as if the
+    /// attribute were absent.
+    #[test]
+    fn malformed_sector_and_range_attributes_are_ignored() {
+        let center = Point::new(10.0, 55.0);
+        let tile = test_tile_geom(center, 0.1);
+        let double = |code, v| s57::Attribute {
+            code,
+            value: s57::AttrValue::Double(v),
+        };
+        let draw = |attrs: &[s57::Attribute]| {
+            let mut layers = HashMap::new();
+            light_sectors_to_features(center, attrs, &tile, false, &mut layers);
+            layers
+        };
+        let sector = [double(136, 10.0), double(137, 90.0)];
+        for bad in [
+            double(136, f64::NAN),
+            double(137, f64::INFINITY),
+            double(136, f64::NEG_INFINITY),
+            double(178, -1e300),
+            double(178, f64::NAN),
+            double(178, f64::INFINITY),
+        ] {
+            let valid: Vec<_> = sector
+                .iter()
+                .filter(|a| a.code != bad.code)
+                .cloned()
+                .collect();
+            let mut with_bad = valid.clone();
+            with_bad.push(bad.clone());
+            assert_eq!(draw(&with_bad), draw(&valid), "{bad:?}");
+        }
     }
 
     #[test]

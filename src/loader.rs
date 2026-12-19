@@ -149,8 +149,10 @@ fn warn_unrecognised(path: &Path, data: &[u8]) {
     }
 }
 
-/// Log a parsed vector cell and pass it on.
-fn parsed_s57(cell: s57::S57Cell, zoom_offset: f64) -> s57::S57Cell {
+/// Drop the cell's geometry off the globe (see
+/// [`s57::S57Cell::drop_non_geographic`]), log the cell and pass it on.
+fn parsed_s57(mut cell: s57::S57Cell, zoom_offset: f64) -> s57::S57Cell {
+    cell.drop_non_geographic();
     debug!(
         name = %cell.name,
         scale = cell.native_scale,
@@ -397,6 +399,43 @@ mod tests {
             s57::object_acronym(cells[0].features[0].type_code),
             Some("DEPARE")
         );
+    }
+
+    /// A malformed record can decode far off the globe, where geo's boolean
+    /// operations panic: it is dropped at load, and the rest of the cell
+    /// loads and resolves its coverage as usual.
+    #[test]
+    fn load_cells_drops_geometry_off_the_globe() {
+        let m = |lon, lat| <[f64; 2]>::from(rnc_format::wgs84_to_rnc_merc(lon, lat));
+        let ([xmin, y_north], [xmax, y_south]) = (m(11.0, 58.0), m(12.0, 57.0));
+        let ring = |east: [f64; 2]| -> Vec<f64> {
+            [m(11.0, 57.0), east, m(12.0, 58.0), m(11.0, 58.0)]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        let (good, bad) = (ring(m(12.0, 57.0)), ring([1e200, y_south]));
+        let data = serde_json::to_vec(&serde_json::json!({
+            "__system__": { "mima": [xmin, y_north, xmax, y_south, 25_000, 25_000], "name": "OFF" },
+            "A_M_COVR": [{ "_XY": good, "CATCOV": 1 }, { "_XY": bad, "CATCOV": 1 }],
+            "A_DEPARE": [
+                { "_XY": good, "DRVAL1": 0, "DRVAL2": 5 },
+                { "_XY": bad, "DRVAL1": 5, "DRVAL2": 10 },
+            ],
+            "L_DEPCNT": [{ "_XY": bad }],
+        }))
+        .unwrap();
+        let dir = Scratch::new("off-globe");
+        let cells = vector(load_cells(&[dir.write("cell.djson", &data)], 0.0));
+        let cell = &cells[0];
+        let kept: Vec<_> = cell
+            .features
+            .iter()
+            .map(|f| (s57::object_acronym(f.type_code), f.geometry.is_geographic()))
+            .collect();
+        assert_eq!(kept, [(Some("DEPARE"), true), (Some("M_COVR"), true)]);
+        let area = geo::Area::unsigned_area(&cell.coverage);
+        assert!((area - 1.0).abs() < 1e-9, "{area}");
     }
 
     #[test]
