@@ -406,6 +406,49 @@ mod tests {
         assert_eq!(icon_image[1], serde_json::json!(["get", "TOPSHP"]));
     }
 
+    /// Mariners identify a light by its characteristic, so the label must
+    /// follow the S-57 attribute catalogue's LITCHR (107) codes; tiles carry
+    /// the raw code.
+    #[test]
+    fn light_label_names_the_s57_litchr_characteristics() {
+        let style = build(5.0, 10.0);
+        let text_field = layer(&style, "LIGHTS-label")["layout"]["text-field"]
+            .as_array()
+            .expect("text-field is a concat expression array");
+        let characteristic = text_field
+            .iter()
+            .filter_map(Value::as_array)
+            .find(|e| e[0] == "match" && e[1] == serde_json::json!(["get", "LITCHR"]))
+            .expect("text-field matches on LITCHR");
+
+        // ["match", input, code, label, code, label, …, fallback]
+        let label = |code: u64| {
+            characteristic[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|[key, _]| *key == code)
+                .and_then(|[_, text]| text.as_str())
+        };
+        for (code, expected) in [
+            (1, "F"),
+            (2, "Fl"),
+            (3, "LFl"),
+            (4, "Q"),
+            (5, "VQ"),
+            (6, "UQ"),
+            (7, "Iso"),
+            (8, "Oc"),
+            (9, "IQ"),
+            (10, "IVQ"),
+            (11, "IUQ"),
+            (12, "Mo"),
+            (13, "FFl"),
+        ] {
+            assert_eq!(label(code), Some(expected), "label for LITCHR {code}");
+        }
+    }
+
     /// Parse the raster style once and hand back the `Value` — shared by the
     /// tests below so each assertion stays focused on one contract.
     fn raster_style_fixture() -> Value {

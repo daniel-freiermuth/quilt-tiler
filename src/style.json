@@ -570,9 +570,9 @@
       "layout": {
         "text-field": ["concat",
           ["match", ["get", "LITCHR"],
-            1, "F", 2, "Fl", 3, "LFl", 4, "Oc",
-            5, "VQ", 6, "UQ", 7, "Iso", 8, "Q",
-            9, "IQ", 10, "IVQ", 11, "Mo", 12, "FFl",
+            1, "F", 2, "Fl", 3, "LFl", 4, "Q",
+            5, "VQ", 6, "UQ", 7, "Iso", 8, "Oc",
+            9, "IQ", 10, "IVQ", 11, "IUQ", 12, "Mo", 13, "FFl",
             25, "Q+LFl", 26, "VQ+LFl", 27, "UQ+LFl",
             28, "Al", 29, "AlFl", ""],
           ["coalesce", ["get", "SIGGRP"], ""],
